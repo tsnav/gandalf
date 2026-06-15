@@ -1,0 +1,16 @@
+# ── Segredos e configuração local ──────────────────────────────
+# Contém o token do HuggingFace e o caminho local do digest — NUNCA versionar
+digest_config.json
+
+# ── Dados pessoais ─────────────────────────────────────────────
+digest.json
+Recordings/
+Transcriptions/
+
+# ── Backups e versões antigas ──────────────────────────────────
+_old versions/
+
+# ── Artefatos do Python ────────────────────────────────────────
+__pycache__/
+*.py[cod]
+*.log
