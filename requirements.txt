@@ -2,5 +2,5 @@
 # (tkinter já vem com o Python no Windows)
 
 whisperx          # transcrição + speaker diarization (puxa torch e whisper)
-easyocr           # OCR da tela compartilhada (puxa torch)
-python-docx       # geração e parsing de DOCX (sumários e Digest)
+easyocr>=1.7.2    # OCR da tela compartilhada (puxa torch)
+python-docx>=1.2  # geração e parsing de DOCX (sumários e Digest)

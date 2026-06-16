@@ -1,0 +1,17 @@
+# Normaliza line endings: repositório sempre LF, checkout no Windows usa CRLF
+* text=auto
+
+# Força LF para arquivos de código e texto
+*.py    text eol=lf
+*.md    text eol=lf
+*.txt   text eol=lf
+*.json  text eol=lf
+*.bat   text eol=crlf
+
+# Binários — sem conversão
+*.ico   binary
+*.jpg   binary
+*.png   binary
+*.mkv   binary
+*.wav   binary
+*.mp4   binary
