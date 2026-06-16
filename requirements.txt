@@ -1,0 +1,6 @@
+# Dependências do Gandalf — instalar com: pip install -r requirements.txt
+# (tkinter já vem com o Python no Windows)
+
+whisperx          # transcrição + speaker diarization (puxa torch e whisper)
+easyocr           # OCR da tela compartilhada (puxa torch)
+python-docx       # geração e parsing de DOCX (sumários e Digest)

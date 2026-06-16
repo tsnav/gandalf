@@ -64,6 +64,10 @@ class MeetingRecorder:
         # Diarization — always on
         self.hf_token_var = tk.StringVar(value="")
 
+        # Screen OCR (shared-screen context) — opt-in per transcription
+        self.read_screen_var = tk.BooleanVar(value=False)
+        self._ocr_reader      = None   # easyocr.Reader, lazy-initialized
+
         # Digest state
         self._digest_path = None
         self._digest_data = {"processed_files": [], "items": []}
@@ -294,6 +298,12 @@ class MeetingRecorder:
                  text="Speaker labels (Speaker 1, 2, …) are detected automatically.",
                  font=("Segoe UI", 8), bg=BG_CARD, fg=TEXT_SEC
                  ).grid(row=3, column=0, columnspan=4, sticky=tk.W, pady=(2, 0))
+
+        ttk.Checkbutton(cfg_inner,
+                        text="Read shared screen for context (OCR — needs the video)",
+                        variable=self.read_screen_var,
+                        style="TCheckbutton"
+                        ).grid(row=4, column=0, columnspan=4, sticky=tk.W, pady=(8, 0))
 
         list_card = self._card(p)
         list_card.pack(fill=tk.BOTH, expand=True, pady=(10, 0))
@@ -574,11 +584,14 @@ class MeetingRecorder:
                 self.set_status("Conversion Error", ERROR)
                 return
 
+            # Keep the video so the shared screen can be read (OCR) at transcription time.
             try:
-                os.remove(mkv_file)
-                self.log_rec("MKV deleted after successful conversion.")
+                kept_mkv = os.path.join(OBS_DIR, f"{base_name}.mkv")
+                if os.path.abspath(kept_mkv) != os.path.abspath(mkv_file):
+                    os.replace(mkv_file, kept_mkv)
+                self.log_rec(f"Video preserved: {os.path.basename(kept_mkv)}")
             except Exception as e:
-                self.log_rec(f"Warning: could not delete MKV: {e}")
+                self.log_rec(f"Warning: could not preserve video: {e}")
 
             wav_size = os.path.getsize(final_wav) / (1024 * 1024)
             self.log_rec(f"Saved: {os.path.basename(final_wav)} ({wav_size:.1f} MB)")
@@ -636,6 +649,8 @@ class MeetingRecorder:
                     txt_file = os.path.join(out_dir, stem + ".txt")
                     self.save_txt(segments, txt_file)
                     self.log_trans(f"  ✓ Saved: {os.path.basename(txt_file)}")
+                    if self.read_screen_var.get():
+                        self._append_screen_context(stem, txt_file)
                     done += 1
                 else:
                     self.log_trans(f"  ✗ No speech detected.")
@@ -705,6 +720,118 @@ class MeetingRecorder:
                 if wsp:
                     word['speaker'] = mapping.get(wsp, wsp)
         return segments
+
+    # ── Shared-screen OCR ─────────────────────────────────────────
+
+    def _find_video_for(self, stem):
+        """Locate the recorded video that matches a transcript stem (same base name)."""
+        for ext in ('.mkv', '.mp4'):
+            candidate = os.path.join(OBS_DIR, stem + ext)
+            if os.path.exists(candidate):
+                return candidate
+        return None
+
+    def _extract_keyframes(self, video_path, out_dir, scene_threshold=0.3, max_frames=60):
+        """Extract distinct frames (scene changes) with their timestamps via ffmpeg.
+
+        Returns a list of (seconds, frame_path) ordered by time.
+        """
+        log_path = os.path.join(out_dir, "_showinfo.log")
+        pattern  = os.path.join(out_dir, "frame_%04d.jpg")
+        # eq(n,0) always grabs the opening screen; gt(scene,...) catches every change after it
+        cmd = [
+            'ffmpeg', '-y', '-i', video_path,
+            '-vf', f"select='eq(n\\,0)+gt(scene\\,{scene_threshold})',showinfo",
+            '-vsync', 'vfr', '-q:v', '3', pattern
+        ]
+        with open(log_path, 'w', encoding='utf-8', errors='ignore') as logf:
+            subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=logf,
+                           text=True, timeout=1800)
+
+        # showinfo prints one "pts_time:NN.NN" per emitted frame, in order
+        times = []
+        try:
+            with open(log_path, 'r', encoding='utf-8', errors='ignore') as logf:
+                for line in logf:
+                    m = re.search(r'pts_time:([0-9.]+)', line)
+                    if m:
+                        times.append(float(m.group(1)))
+        except Exception:
+            pass
+        try:
+            os.remove(log_path)
+        except Exception:
+            pass
+
+        frames = sorted(f for f in os.listdir(out_dir)
+                        if f.startswith("frame_") and f.endswith(".jpg"))
+        paired = []
+        for idx, fname in enumerate(frames):
+            secs = times[idx] if idx < len(times) else 0
+            paired.append((secs, os.path.join(out_dir, fname)))
+
+        # Bound the cost: if too many scenes, keep an evenly-spaced subset
+        if len(paired) > max_frames:
+            step   = len(paired) / max_frames
+            paired = [paired[int(i * step)] for i in range(max_frames)]
+        return paired
+
+    def _get_ocr_reader(self):
+        """Lazily build the easyocr reader (slow first call — loads models)."""
+        if self._ocr_reader is None:
+            import easyocr
+            lang = self.whisper_lang.get()
+            langs = ['en'] if lang in ('en', 'auto') else [lang, 'en']
+            self._ocr_reader = easyocr.Reader(langs, gpu=False, verbose=False)
+        return self._ocr_reader
+
+    def _append_screen_context(self, stem, txt_file):
+        """Read the shared screen from the matching video (OCR) and append it to the transcript."""
+        video = self._find_video_for(stem)
+        if not video:
+            self.log_trans("  ⚠ Screen OCR skipped — no matching video found.")
+            return
+
+        import tempfile, shutil
+        self.log_trans("  Reading shared screen (OCR)…")
+        tmp_dir = tempfile.mkdtemp(prefix="gandalf_ocr_")
+        try:
+            frames = self._extract_keyframes(video, tmp_dir)
+            if not frames:
+                self.log_trans("  ⚠ No distinct screens detected in the video.")
+                return
+
+            reader = self._get_ocr_reader()
+            entries  = []
+            prev_text = ""
+            for secs, frame_path in frames:
+                try:
+                    lines = reader.readtext(frame_path, detail=0, paragraph=True)
+                except Exception:
+                    lines = []
+                text = " ".join(l.strip() for l in lines if l.strip())
+                text = re.sub(r'\s+', ' ', text).strip()
+                # Skip empty or near-duplicate screens
+                if len(text) < 10 or text == prev_text:
+                    continue
+                entries.append(f"[{self.format_timestamp(secs)}] {text}")
+                prev_text = text
+
+            if not entries:
+                self.log_trans("  ⚠ Screen OCR found no readable text.")
+                return
+
+            with open(txt_file, 'a', encoding='utf-8') as f:
+                f.write("\n\n")
+                f.write("=" * 50 + "\n")
+                f.write("SHARED SCREEN CONTEXT (OCR — auto-extracted)\n")
+                f.write("=" * 50 + "\n\n")
+                f.write("\n\n".join(entries) + "\n")
+            self.log_trans(f"  ✓ Screen context added ({len(entries)} screen(s)).")
+        except Exception as e:
+            self.log_trans(f"  Screen OCR error: {e}")
+        finally:
+            shutil.rmtree(tmp_dir, ignore_errors=True)
 
     def format_timestamp(self, seconds):
         h = int(seconds // 3600)
